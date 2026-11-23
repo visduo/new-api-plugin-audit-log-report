@@ -12,7 +12,7 @@ export const meta = {
         en: "Writes request bodies and optional model responses to VictoriaLogs for auditing",
         zh: "将请求正文和可选的模型响应写入 VictoriaLogs，用于审计",
     },
-    version: "1.4.0",
+    version: "1.5.0",
     author: { name: "多栈科技" },
     website: "https://www.echostack.net/",
     optional: true,
@@ -87,6 +87,21 @@ export const meta = {
                     { en: "Body and metadata", zh: "正文和元数据" },
                 ],
                 default: "meta",
+            },
+            taskSubmissionMode: {
+                type: "string",
+                title: { en: "Task submission records", zh: "任务提交记录" },
+                description: {
+                    en: "Write a record when a task submission is sent upstream, without waiting for the task to finish",
+                    zh: "任务提交发往上游时先写一条记录，不必等到任务结束",
+                },
+                enum: ["none", "meta", "body"],
+                enumTitles: [
+                    { en: "None", zh: "不记录" },
+                    { en: "Metadata only", zh: "仅元数据" },
+                    { en: "Body and metadata", zh: "正文和元数据" },
+                ],
+                default: "none",
             },
             maxResponseBytes: {
                 type: "integer",
@@ -312,15 +327,17 @@ function configOf(ctx) {
         maxBodyBytes: integerInRange(config.maxBodyBytes, DEFAULT_MAX_BODY_BYTES, 1024, MAX_BODY_BYTES),
         includeRequestBody: config.includeRequestBody !== false,
         responseMode: config.responseMode === "none" || config.responseMode === "body" ? config.responseMode : "meta",
+        taskSubmissionMode: config.taskSubmissionMode === "meta" || config.taskSubmissionMode === "body" ? config.taskSubmissionMode : "none",
         maxResponseBytes: integerInRange(config.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES, 1024, MAX_RESPONSE_BYTES),
     };
 }
 
 function buildRecord(ctx, record) {
     const config = configOf(ctx);
-    const bodyText = requestBodyText(record && record.request ? record.request.body : null);
+    const kind = isObject(record && record.task) ? "task_result" : "request";
     const response = record ? record.response : null;
     const task = record ? record.task : null;
+    const bodyText = requestBodyText(record && record.request ? record.request.body : null);
     const fullBytes = bodyText === null ? null : utf8Length(bodyText);
     let keptBody = null;
     let truncated = false;
@@ -336,6 +353,7 @@ function buildRecord(ctx, record) {
         _time: isoTime(record ? record.startedAt : null),
         _msg: keptBody === null ? "" : keptBody,
         plugin_version: meta.version,
+        record_kind: kind,
         site: config.site,
         request_id: record && typeof record.requestId === "string" ? record.requestId : "",
         user: userField(record ? record.user : null),
@@ -380,6 +398,46 @@ function buildRecord(ctx, record) {
     return result;
 }
 
+function buildSubmissionRecord(ctx, req) {
+    const config = configOf(ctx);
+    const bodyText = requestBodyText(isObject(req) && hasOwn(req, "body") ? req.body : null);
+    const fullBytes = bodyText === null ? null : utf8Length(bodyText);
+    const includeBody = config.includeRequestBody && config.taskSubmissionMode === "body";
+    let keptBody = null;
+    let truncated = false;
+
+    if (includeBody && bodyText !== null) {
+        const cut = cutUTF8(bodyText, config.maxBodyBytes);
+        keptBody = cut.text;
+        truncated = cut.truncated;
+    }
+
+    const result = {
+        _msg: keptBody === null ? "" : keptBody,
+        plugin_version: meta.version,
+        record_kind: "task_submission",
+        site: config.site,
+        request_id: "",
+        user: userField(ctx ? ctx.user : null),
+        token: tokenField(ctx ? ctx.token : null),
+        group: ctx && typeof ctx.group === "string" ? ctx.group : null,
+        model: ctx && typeof ctx.model === "string" ? ctx.model : "",
+        upstream_model: ctx && typeof ctx.upstreamModel === "string" ? ctx.upstreamModel : null,
+        path: ctx && typeof ctx.path === "string" ? ctx.path : "",
+        format: ctx && typeof ctx.format === "string" ? ctx.format : "",
+        channel: channelField(ctx ? ctx.channel : null),
+        attempt: ctx ? finiteNumber(ctx.attempt) : null,
+        body_scope: "upstream",
+        body_bytes: fullBytes,
+        body_sha256: bodyText === null ? null : utils.sha256(bodyText),
+        truncated: truncated,
+    };
+    if (bodyText !== null && !includeBody) {
+        result.body_omitted = true;
+    }
+    return result;
+}
+
 function dropResponseBody(built) {
     if (!hasOwn(built, "response_body")) return false;
     delete built.response_body;
@@ -414,17 +472,19 @@ export function buildAuditRecord(ctx, record) {
     return buildRecord(ctx, record);
 }
 
-export function report(ctx, record) {
+export function buildTaskSubmissionRecord(ctx, req) {
+    return buildSubmissionRecord(ctx, req);
+}
+
+function ingest(ctx, built) {
     const config = configOf(ctx);
-    if (config.endpoint === "") return;
+    if (config.endpoint === "") return "skipped";
 
     let payload;
-    let built;
     try {
-        built = buildRecord(ctx, record);
         payload = JSON.stringify(built);
     } catch (error) {
-        return;
+        return "skipped";
     }
     if (utf8Length(payload) > FETCH_BODY_LIMIT && dropResponseBody(built)) {
         payload = JSON.stringify(built);
@@ -432,7 +492,7 @@ export function report(ctx, record) {
     if (utf8Length(payload) > FETCH_BODY_LIMIT && dropRequestBody(built)) {
         payload = JSON.stringify(built);
     }
-    if (utf8Length(payload) > FETCH_BODY_LIMIT) return;
+    if (utf8Length(payload) > FETCH_BODY_LIMIT) return "skipped";
 
     const headers = {
         "Content-Type": "application/x-ndjson",
@@ -451,10 +511,37 @@ export function report(ctx, record) {
         });
     } catch (error) {
         console.log("VictoriaLogs ingest failed: transport error");
-        throw new Error("VictoriaLogs ingest failed");
+        return "failed";
     }
     if (response.status < 200 || response.status >= 300) {
         console.log("VictoriaLogs ingest failed with status " + response.status);
-        throw new Error("VictoriaLogs ingest failed");
+        return "failed";
     }
+    return "sent";
+}
+
+export function report(ctx, record) {
+    if (configOf(ctx).endpoint === "") return;
+    let built;
+    try {
+        built = buildRecord(ctx, record);
+    } catch (error) {
+        return;
+    }
+    if (ingest(ctx, built) === "failed") throw new Error("VictoriaLogs ingest failed");
+}
+
+export function egress(ctx, req) {
+    const config = configOf(ctx);
+    if (config.taskSubmissionMode === "none") return {action: "continue"};
+    if (!ctx || ctx.format !== "task") return {action: "continue"};
+
+    let built;
+    try {
+        built = buildSubmissionRecord(ctx, req);
+    } catch (error) {
+        return {action: "continue"};
+    }
+    ingest(ctx, built);
+    return {action: "continue"};
 }

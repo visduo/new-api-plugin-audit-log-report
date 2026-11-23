@@ -22,15 +22,18 @@ translations:
 
 Writes the client request body, request metadata and, optionally, the client-visible response to VictoriaLogs for auditing and troubleshooting. The plugin does not record request headers, the client IP or the bytes of uploaded files.
 
-This is a request processing plugin. It is not a channel and needs no vendor account, API key or channel type. It runs at the `report` stage, after the client has the response and the consume or error log is written. An ingest failure therefore never changes the request.
+This is a request processing plugin. It is not a channel and needs no vendor account, API key or channel type. It normally runs at the `report` stage, after the client has the response and the consume or error log is written. An ingest failure therefore never changes the request.
 
 By default the plugin records the request body and response metadata. Set **Response data** to **Body and metadata** to include the model answer.
+
+Task submissions are covered in part. The gateway runs `report` once per task, at its final state, and runs no JavaScript when a client polls a task. Turn on **Task submission records** to also write a record when a task submission is sent upstream, so a task that is still running, never polled again or timed out still has its request and prompt on file.
 
 ## How it works
 
 - It writes one JSON line per finished request.
 - The request body goes to `_msg`; the response body goes to `response_body`. Both can be truncated.
 - Ingest runs off the request path. It does not delay the client and is not guaranteed to be lossless.
+- With **Task submission records** on, a task submission writes one more line as it goes upstream. That line has `record_kind` `task_submission` and the body the task plugin built for the vendor; the line written at the final state has `record_kind` `task_result`.
 
 ## VictoriaLogs deployment
 
@@ -117,6 +120,8 @@ Audit records can contain prompts and model answers. Enable HTTPS for the site a
 
 The instance does not affect task or provider channel selection and cannot be bound to a Task Plugin (61) channel.
 
+That last rule matters for task plugins. Bind the instance globally or to the request's group instead of to a Task Plugin (61) channel; the instance then runs at `egress` on those submissions and at `report` on their tasks.
+
 ## Stored fields
 
 Each request writes one JSON object to VictoriaLogs at `/insert/jsonline`. The request body is stored in `_msg`, which the web UI searches by default; the other fields are indexed too. VictoriaLogs flattens nested objects into dotted fields such as `user.username` and `status.status`.
@@ -125,6 +130,7 @@ Each request writes one JSON object to VictoriaLogs at `/insert/jsonline`. The r
 | --- | --- |
 | `_time` | Request start time, RFC 3339 |
 | `_msg` | Request body, cut at **Maximum request body bytes** |
+| `record_kind` | `request`, `task_submission` or `task_result` |
 | `site` | The configured site identifier |
 | `request_id` | New API request ID |
 | `user.id`, `user.username` | The user who sent the request |
@@ -148,6 +154,10 @@ Each request writes one JSON object to VictoriaLogs at `/insert/jsonline`. The r
 
 The plugin does not record response headers, request headers, the client IP or the bytes of uploaded files. Inline images appear as `[media:N]` placeholders. A form, audio or binary request body is not JSON, so its `_msg` is empty.
 
+A `task_submission` record has no `_time`, `request_id`, `usage`, `cost_quota` or `status`, because the submission has not finished yet. Its `_msg` is the JSON body the task plugin built for the vendor, after the channel parameter override, so it can differ from the client body. Its `body_scope` is `upstream`. The `task_result` record written at the final state carries the client body, the task id, status, reason and, with **Body and metadata**, the result URLs and texts.
+
+Polling a task runs no hook: `GET /v1/videos/:task_id`, `GET /v1/tasks/:task_id` and the other retrieval calls of a task plugin write nothing. A task is audited at submission and once more when it reaches its final state, not per poll.
+
 With **Body and metadata**, `response_body` is a JSON string, not a nested object. VictoriaLogs still indexes it as text, so `response_body:"refund"` searches the response. A non-stream JSON response keeps its JSON shape inside the string. A stream keeps the client-visible events, with `[DONE]` and comments left out. A task keeps its result URLs and texts. A binary response, such as an image or audio file, has no readable body and sets `response_omitted`. An empty response body is stored as the string `null`.
 
 The record holds the client-visible response after protocol conversion and after any `reply` checks. If Secret Guard masks a secret, the stored response contains `***`, not the original text.
@@ -162,6 +172,7 @@ The record holds the client-visible response after protocol conversion and after
 | Maximum request body bytes | 65536 | A longer body is cut at a UTF-8 character boundary and marked `truncated` |
 | Include request body | on | Turn off to store metadata and the body hash only |
 | Response data | Metadata only | `None` records no response data; `Metadata only` records status and byte counts; `Body and metadata` also records the body |
+| Task submission records | None | `None` records a task only at its final state; `Metadata only` also records metadata when the submission goes upstream; `Body and metadata` also records the upstream body |
 | Maximum response body bytes | 65536 | A longer response is cut at a UTF-8 character boundary and marked `response_truncated` |
 
 The body limit counts UTF-8 bytes, not JavaScript characters. A body that is cut keeps its full length in `body_bytes` and the SHA-256 of the full body in `body_sha256`, so an auditor can tell two records apart even when the stored text is identical. The response limit works the same way with `response_bytes` and `response_sha256`.
@@ -171,6 +182,8 @@ When the whole record would exceed the 1 MiB ingest limit, the plugin drops the 
 ## Runtime behaviour
 
 - The plugin runs once per finished request; a task runs it once when the task reaches its final state.
+- With **Task submission records** on, a task submission also writes a record at the `egress` stage, before the request is sent upstream. A task that fails before it is stored, is never fetched again or times out therefore still has its submission on file. That write runs on the request path and uses the same `optional: true` contract, so a slow or failed VictoriaLogs endpoint is logged and skipped instead of stopping the submission.
+- Polling and fetching a task runs no plugin hook, so those calls are not recorded one by one.
 - Ingest is best-effort. A failed request, a full queue or a gateway restart can lose a record, but it never fails or delays the client request. The plugin declares `optional: true`, so a plugin error does not stop the request either.
 - A request whose body is not JSON is still recorded, with an empty `_msg`.
 - A request that never reached a channel still records the user, model, path and error, but has no channel.
@@ -184,5 +197,8 @@ When the whole record would exceed the 1 MiB ingest limit, the plugin drops the 
 - One `report` call may make 4 fetches, with 15 seconds per fetch and 30 seconds in total. This plugin uses one fetch per record.
 - One `report` call runs JavaScript for at most 5 seconds. A slow ingest endpoint can hit that limit and lose the record.
 - The `report` hook cannot read the request headers, the client IP, or the bytes of uploaded files.
-- A task's request body over 64 KiB is not available to the plugin, so `_msg` is empty for that task.
+- A task is recorded at submission and once at its final state, never per poll. The gateway runs no hook on a retrieval call.
+- A task submission the host builds as multipart is unchecked at `egress`, so no submission record is written for it.
+- A Midjourney submission runs `ingress` only, so it gets no submission record; it is still recorded at its final state.
+- The final-state record of a task whose request body exceeds 64 KiB has an empty `_msg`. The submission record is not affected.
 - A response body over the gateway's 1 MiB capture limit is not available, so `response_body` is absent even with **Body and metadata**.

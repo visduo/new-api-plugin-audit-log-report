@@ -144,7 +144,8 @@
       "expected": {
         "_time": "2025-11-15T09:46:40.000Z",
         "_msg": "{\"messages\":[{\"content\":\"hello\",\"role\":\"user\"}],\"model\":\"gpt-4o-mini\"}",
-        "plugin_version": "1.3.0",
+        "plugin_version": "1.5.0",
+        "record_kind": "request",
         "site": "beijing",
         "request_id": "req-2",
         "user": null,
@@ -231,7 +232,8 @@
       "expected": {
         "_time": "2025-11-15T09:46:40.000Z",
         "_msg": "{\"messages\":[{\"content\":\"hello\",\"role\":\"user\"}],\"model\":\"gpt-4o-mini\"}",
-        "plugin_version": "1.3.0",
+        "plugin_version": "1.5.0",
+        "record_kind": "request",
         "site": "beijing",
         "request_id": "req-3",
         "user": null,
@@ -311,7 +313,8 @@
       "expected": {
         "_time": "2025-11-15T09:46:40.000Z",
         "_msg": "{\"messages\":[],\"model\":\"gpt-4o-mini\"}",
-        "plugin_version": "1.3.0",
+        "plugin_version": "1.5.0",
+        "record_kind": "request",
         "site": "beijing",
         "request_id": "req-4",
         "user": null,
@@ -386,7 +389,8 @@
       "expected": {
         "_time": "2025-11-15T09:46:40.000Z",
         "_msg": "{\"messages\":[],\"model\":\"gpt-4o-mini\"}",
-        "plugin_version": "1.3.0",
+        "plugin_version": "1.5.0",
+        "record_kind": "request",
         "site": "",
         "request_id": "req-5",
         "user": null,
@@ -422,6 +426,139 @@
         "response_sha256": "2a4d5683045a2ba1f8565f41937abb18a48b89d719b03fc965d06491de38ea30",
         "response_truncated": true,
         "response_omitted": false
+      }
+    },
+    {
+      "name": "task submission body mode stores the upstream body",
+      "hook": "buildTaskSubmissionRecord",
+      "args": [
+        {
+          "config": {
+            "endpoint": "http://127.0.0.1:9428/insert/jsonline",
+            "site": "beijing",
+            "taskSubmissionMode": "body"
+          },
+          "format": "task",
+          "path": "/v1/videos",
+          "model": "sora-2",
+          "upstreamModel": "sora-2-2025",
+          "group": "default",
+          "user": {
+            "id": 7,
+            "username": "alice"
+          },
+          "token": {
+            "id": 9,
+            "name": "ci"
+          },
+          "channel": {
+            "id": 3,
+            "type": 61
+          },
+          "attempt": 0
+        },
+        {
+          "body": {
+            "model": "sora-2",
+            "prompt": "a cat"
+          }
+        }
+      ],
+      "expected": {
+        "_msg": "{\"model\":\"sora-2\",\"prompt\":\"a cat\"}",
+        "plugin_version": "1.5.0",
+        "record_kind": "task_submission",
+        "site": "beijing",
+        "request_id": "",
+        "user": {
+          "id": 7,
+          "username": "alice"
+        },
+        "token": {
+          "id": 9,
+          "name": "ci"
+        },
+        "group": "default",
+        "model": "sora-2",
+        "upstream_model": "sora-2-2025",
+        "path": "/v1/videos",
+        "format": "task",
+        "channel": {
+          "id": 3,
+          "type": 61
+        },
+        "attempt": 0,
+        "body_scope": "upstream",
+        "body_bytes": 35,
+        "body_sha256": "96286aa4f9b5f66496cc6c0e93da890a1fa0d6bdd165b744d7ba42c2296fdf3a",
+        "truncated": false
+      }
+    },
+    {
+      "name": "task submission metadata mode omits the body",
+      "hook": "buildTaskSubmissionRecord",
+      "args": [
+        {
+          "config": {
+            "endpoint": "http://127.0.0.1:9428/insert/jsonline",
+            "site": "beijing",
+            "taskSubmissionMode": "meta"
+          },
+          "format": "task",
+          "path": "/v1/videos",
+          "model": "sora-2",
+          "upstreamModel": "sora-2-2025",
+          "group": "default",
+          "user": {
+            "id": 7,
+            "username": "alice"
+          },
+          "token": {
+            "id": 9,
+            "name": "ci"
+          },
+          "channel": {
+            "id": 3,
+            "type": 61
+          },
+          "attempt": 0
+        },
+        {
+          "body": {
+            "model": "sora-2",
+            "prompt": "a cat"
+          }
+        }
+      ],
+      "expected": {
+        "_msg": "",
+        "plugin_version": "1.5.0",
+        "record_kind": "task_submission",
+        "site": "beijing",
+        "request_id": "",
+        "user": {
+          "id": 7,
+          "username": "alice"
+        },
+        "token": {
+          "id": 9,
+          "name": "ci"
+        },
+        "group": "default",
+        "model": "sora-2",
+        "upstream_model": "sora-2-2025",
+        "path": "/v1/videos",
+        "format": "task",
+        "channel": {
+          "id": 3,
+          "type": 61
+        },
+        "attempt": 0,
+        "body_scope": "upstream",
+        "body_bytes": 35,
+        "body_sha256": "96286aa4f9b5f66496cc6c0e93da890a1fa0d6bdd165b744d7ba42c2296fdf3a",
+        "truncated": false,
+        "body_omitted": true
       }
     }
   ]
